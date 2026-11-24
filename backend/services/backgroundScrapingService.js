@@ -120,12 +120,9 @@ class BackgroundScrapingService {
    */
   static async initialize() {
     try {
-      // Initialize browser pool for resource management
-      // This prevents "pthread_create: Resource temporarily unavailable" errors
-      // when scraping large numbers of URLs (e.g., 12,000 URLs)
-      console.log('\n🌐 Initializing browser pool for large-scale scraping...');
-      await browserPool.initialize();
-      console.log('✅ Browser pool initialized successfully\n');
+      // ✅ MEMORY FIX: The browser pool is no longer launched at boot. It starts on the first
+      // acquireBrowser() of a job and closes itself after sitting idle (BROWSER_IDLE_SHUTDOWN_MS),
+      // so idle Chromium instances don't hold memory between jobs.
 
       // Register the dataset scraping worker
       jobQueue.registerWorker('dataset-scraping', async (jobData, progressCallback) => {

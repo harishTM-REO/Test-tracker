@@ -62,6 +62,14 @@ class BrowserPoolService {
     this.totalUrlsProcessed = 0;
     this.lastRefreshAt = null;
 
+    // ✅ MEMORY FIX: Browsers launch lazily on first acquire and close after the pool sits idle.
+    // Idle Chromium instances were holding 1-2 GB between jobs. Set BROWSER_IDLE_SHUTDOWN_MS=0 to keep them open.
+    this.initPromise = null; // Shared by concurrent initialize() calls so browsers launch only once
+    this.idleClosePromise = null; // Set while an idle shutdown is closing browsers
+    this.idleShutdownTimer = null;
+    const idleShutdownMs = parseInt(process.env.BROWSER_IDLE_SHUTDOWN_MS);
+    this.idleShutdownMs = isNaN(idleShutdownMs) ? 300000 : idleShutdownMs; // Default: 5 min
+
     this.stats = {
       totalBrowsersCreated: 0,
       totalBrowsersClosed: 0,
@@ -100,11 +108,27 @@ class BrowserPoolService {
   }
 
   async initialize() {
+    this.cancelIdleShutdown();
+
+    // Don't launch new browsers while an idle shutdown is still closing the old ones
+    if (this.idleClosePromise) {
+      await this.idleClosePromise;
+    }
+
     if (this.isInitialized) {
       console.log('⚠️  Browser pool already initialized, skipping...');
       return;
     }
-  
+
+    if (!this.initPromise) {
+      this.initPromise = this.launchPool().finally(() => {
+        this.initPromise = null;
+      });
+    }
+    return this.initPromise;
+  }
+
+  async launchPool() {
     console.log(`\n🚀 Starting browser pool initialization with ${this.poolSize} browsers...`);
   
     try {
@@ -258,6 +282,14 @@ class BrowserPoolService {
   }
 
   async acquireBrowser() {
+    this.cancelIdleShutdown();
+
+    // ✅ MEMORY FIX: Launch browsers on demand (pool is no longer started at server boot).
+    // Also wait out an idle shutdown that is mid-close so we never hand out a closing browser.
+    if (!this.isInitialized || this.idleClosePromise) {
+      await this.initialize();
+    }
+
     return new Promise(async (resolve, reject) => {
       const queueTimeout = parseInt(process.env.QUEUE_TIMEOUT) || 40000;
       let timeoutHandle;
@@ -459,6 +491,7 @@ class BrowserPoolService {
           console.log(`⏳ No available browsers, request re-queued`);
         }
       }
+      this.scheduleIdleShutdown();
       return;
     }
 
@@ -482,6 +515,45 @@ class BrowserPoolService {
       } else {
         console.warn(`⚠️ Prevented duplicate browser return to pool (${this.getStats().available}/${this.poolSize} available)`);
       }
+    }
+
+    this.scheduleIdleShutdown();
+  }
+
+  /**
+   * Close all browsers once the pool has had no busy browsers and no waiting requests
+   * for idleShutdownMs. The next acquireBrowser() relaunches them.
+   */
+  scheduleIdleShutdown() {
+    if (this.idleShutdownMs <= 0 || !this.isInitialized) return;
+    if (this.busyBrowsers.size > 0 || this.waitingQueue.length > 0) return;
+
+    this.cancelIdleShutdown();
+    this.idleShutdownTimer = setTimeout(() => {
+      this.idleShutdownTimer = null;
+
+      if (!this.isInitialized || this.initPromise || this.busyBrowsers.size > 0 || this.waitingQueue.length > 0) return;
+
+      // A page-limit restart is still swapping a browser in; check again later
+      if (this.browsersCurrentlyRestarting.size > 0 || this.browsers.some(b => b === null)) {
+        this.scheduleIdleShutdown();
+        return;
+      }
+
+      console.log(`💤 Browser pool idle for ${Math.round(this.idleShutdownMs / 1000)}s, closing browsers to free memory (they relaunch on the next request)`);
+      this.idleClosePromise = this.closeAll().finally(() => {
+        this.idleClosePromise = null;
+      });
+    }, this.idleShutdownMs);
+
+    // Don't keep the process alive just for this timer
+    if (this.idleShutdownTimer.unref) this.idleShutdownTimer.unref();
+  }
+
+  cancelIdleShutdown() {
+    if (this.idleShutdownTimer) {
+      clearTimeout(this.idleShutdownTimer);
+      this.idleShutdownTimer = null;
     }
   }
 
