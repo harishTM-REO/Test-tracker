@@ -34,8 +34,13 @@ class PlaywrightPoolService {
     this.browsers = [];
     this.availableBrowsers = [];
     this.busyBrowsers = new Set();
+    // Each entry is { resolve, reject, timer, settled } - see acquireBrowser()
     this.waitingQueue = [];
     this.isInitialized = false;
+    this.initPromise = null;
+    this.closingPromise = null;
+    // Bumped whenever the pool is torn down, so in-flight restarts know not to re-add browsers
+    this.generation = 0;
 
     // Page counter per browser - triggers restart after N pages
     this.pageCountPerBrowser = new Map();
@@ -72,11 +77,22 @@ class PlaywrightPoolService {
   }
 
   async initialize() {
+    if (this.closingPromise) {
+      await this.closingPromise;
+    }
     if (this.isInitialized) {
-      console.log('⚠️  Playwright browser pool already initialized, skipping...');
       return;
     }
+    // Concurrent callers share a single launch instead of each starting a pool
+    if (!this.initPromise) {
+      this.initPromise = this.launchPool().finally(() => {
+        this.initPromise = null;
+      });
+    }
+    return this.initPromise;
+  }
 
+  async launchPool() {
     console.log(`\n🚀 Starting Playwright browser pool initialization with ${this.poolSize} browsers...`);
 
     this.poolCreatedAt = Date.now();
@@ -101,12 +117,49 @@ class PlaywrightPoolService {
         console.log(`   ✅ Browser ${i + 1}/${this.poolSize} launched successfully`);
       } catch (error) {
         console.error(`   ❌ Failed to launch browser ${i + 1}:`, error.message);
+        // Don't leave the browsers that did launch running outside the pool
+        const launched = this.browsers;
+        this.browsers = [];
+        this.availableBrowsers = [];
+        await Promise.all(launched.map(b => b.close().catch(() => {})));
         throw error;
       }
     }
 
     this.isInitialized = true;
     console.log(`✅ Playwright browser pool initialized successfully with ${this.browsers.length} browsers\n`);
+
+    // Serve anything that queued while the pool was being (re)built, e.g. during restart()
+    while (this.availableBrowsers.length > 0 && this.waitingQueue.length > 0) {
+      const browser = this.availableBrowsers.shift();
+      if (!this.handToWaiter(browser)) {
+        this.availableBrowsers.unshift(browser);
+        break;
+      }
+    }
+  }
+
+  /**
+   * Give a browser to the oldest live waiter. Waiters that already timed out are skipped,
+   * so a returned browser is never handed to a caller that has stopped listening.
+   * @returns {boolean} true if the browser was handed over
+   */
+  handToWaiter(browser) {
+    while (this.waitingQueue.length > 0) {
+      const waiter = this.waitingQueue.shift();
+      if (waiter.settled) continue;
+      waiter.settled = true;
+      clearTimeout(waiter.timer);
+      this.busyBrowsers.add(browser);
+      waiter.resolve(browser);
+      return true;
+    }
+    return false;
+  }
+
+  removeWaiter(waiter) {
+    const index = this.waitingQueue.indexOf(waiter);
+    if (index !== -1) this.waitingQueue.splice(index, 1);
   }
 
   async launchBrowser(browserIndex = 1) {
@@ -269,12 +322,17 @@ class PlaywrightPoolService {
     // Wait for a browser to become available with timeout protection
     const ACQUIRE_TIMEOUT = parseInt(process.env.BROWSER_ACQUIRE_TIMEOUT) || 300000; // 5 minutes default
 
-    const waitPromise = new Promise((resolve) => {
-      this.waitingQueue.push(resolve);
-    });
+    // The waiter's timer is cleared as soon as it gets a browser, and a waiter that times out
+    // is removed from the queue. Previously the timer kept running after a successful wait
+    // (firing fake timeouts and zombie cleanups mid-job), and timed-out resolvers stayed in the
+    // queue, swallowing the next released browser so it stayed "busy" forever.
+    return new Promise((resolve, reject) => {
+      const waiter = { resolve, reject, timer: null, settled: false };
+      this.waitingQueue.push(waiter);
 
-    const timeoutPromise = new Promise((_, reject) =>
-      setTimeout(async () => {
+      waiter.timer = setTimeout(async () => {
+        if (waiter.settled) return;
+
         // Log pool state for debugging
         const poolStats = this.getStats();
         console.error(`\n❌ BROWSER ACQUISITION TIMEOUT after ${ACQUIRE_TIMEOUT}ms`);
@@ -287,24 +345,26 @@ class PlaywrightPoolService {
           console.error(`🧹 Detected zombie browsers or pool size mismatch. Running emergency cleanup...`);
           try {
             await this.cleanupZombieBrowsers();
-            // After cleanup, try to serve waiting requests
-            while (this.waitingQueue.length > 0 && this.availableBrowsers.length > 0) {
-              const resolve = this.waitingQueue.shift();
-              const browser = this.availableBrowsers.shift();
-              this.busyBrowsers.add(browser);
-              resolve(browser);
-            }
-            return; // Don't reject if cleanup succeeded
           } catch (cleanupError) {
             console.error(`❌ Cleanup failed:`, cleanupError.message);
           }
+          if (waiter.settled) return; // a browser was handed over during cleanup
+          if (this.availableBrowsers.length > 0) {
+            this.removeWaiter(waiter);
+            const browser = this.availableBrowsers.shift();
+            waiter.settled = true;
+            this.busyBrowsers.add(browser);
+            resolve(browser);
+            return;
+          }
         }
 
+        if (waiter.settled) return;
+        waiter.settled = true;
+        this.removeWaiter(waiter);
         reject(new Error(`Browser acquisition timeout - all ${this.poolSize} browsers stuck for ${ACQUIRE_TIMEOUT}ms. Pool may be deadlocked.`));
-      }, ACQUIRE_TIMEOUT)
-    );
-
-    return Promise.race([waitPromise, timeoutPromise]);
+      }, ACQUIRE_TIMEOUT);
+    });
   }
 
   releaseBrowser(browser) {
@@ -339,11 +399,8 @@ class PlaywrightPoolService {
    * Helper method to return browser to pool (extracted for reuse in error recovery)
    */
   returnBrowserToPool(browser) {
-    if (this.waitingQueue.length > 0) {
-      const resolve = this.waitingQueue.shift();
-      this.busyBrowsers.add(browser);
+    if (this.handToWaiter(browser)) {
       console.log(`🔄 Returning browser to waiting request (queue size: ${this.waitingQueue.length})`);
-      resolve(browser);
     } else {
       // ✅ FIX: Check for duplicates before adding to prevent pool count exceeding pool size
       if (!this.availableBrowsers.includes(browser)) {
@@ -375,6 +432,7 @@ class PlaywrightPoolService {
 
   async scheduleAsyncRestart(browser) {
     const browserIndex = this.browsers.indexOf(browser);
+    const generation = this.generation;
 
     try {
       console.log(`🔧 Closing browser ${browserIndex + 1} due to page limit (${this.pageCountPerBrowser.get(browser)}/${this.maxPagesBeforeRestart})...`);
@@ -397,6 +455,13 @@ class PlaywrightPoolService {
       console.log(`   🚀 Launching fresh browser ${browserIndex + 1}...`);
       const newBrowser = await this.launchBrowser(browserIndex + 1);
 
+      // The pool was closed or rebuilt while we were restarting - this slot no longer exists
+      if (generation !== this.generation) {
+        console.log(`   ⏭️ Pool was reset during restart of browser ${browserIndex + 1}; discarding replacement`);
+        await newBrowser.close().catch(() => {});
+        return;
+      }
+
       // Replace in pool
       this.browsers[browserIndex] = newBrowser;
       this.pageCountPerBrowser.delete(browser);
@@ -404,10 +469,8 @@ class PlaywrightPoolService {
       this.stats.totalBrowserRestarts++;
 
       // Return to available pool
-      if (this.waitingQueue.length > 0) {
-        const resolve = this.waitingQueue.shift();
-        this.busyBrowsers.add(newBrowser);
-        resolve(newBrowser);
+      if (this.handToWaiter(newBrowser)) {
+        // handed straight to a waiting request
       } else {
         // ✅ FIX: Check for duplicates before adding to prevent pool corruption
         if (!this.availableBrowsers.includes(newBrowser)) {
@@ -575,31 +638,57 @@ class PlaywrightPoolService {
     console.log(`✅ Cleanup complete: ${this.browsers.length} browsers in pool`);
   }
 
-  async closeAll() {
+  /**
+   * Close every browser and reset the pool. The next acquireBrowser() launches a fresh pool.
+   * @param {Object} options
+   * @param {boolean} options.keepWaiters - keep queued acquire requests so they are served once
+   *   the pool is rebuilt (used by restart()). Otherwise they are rejected instead of being
+   *   left hanging until their timeout.
+   */
+  async closeAll(options = {}) {
+    if (this.initPromise) {
+      await this.initPromise.catch(() => {});
+    }
     console.log('🛑 Closing all Playwright browsers...');
 
-    for (const browser of this.browsers) {
-      try {
-        await browser.close();
-        this.stats.totalBrowsersClosed++;
-      } catch (error) {
-        console.warn(`⚠️ Error closing browser:`, error.message);
-      }
-    }
-
+    // Reset state first so nothing hands out a browser that is about to be closed
+    const browsers = this.browsers.filter(Boolean);
+    this.generation++;
     this.browsers = [];
     this.availableBrowsers = [];
     this.busyBrowsers.clear();
-    this.waitingQueue = [];
     this.pageCountPerBrowser.clear();
     this.isInitialized = false;
 
-    console.log('✅ All Playwright browsers closed');
+    if (!options.keepWaiters) {
+      for (const waiter of this.waitingQueue.splice(0)) {
+        if (waiter.settled) continue;
+        waiter.settled = true;
+        clearTimeout(waiter.timer);
+        waiter.reject(new Error('Browser pool was closed while waiting for a browser'));
+      }
+    }
+
+    const closing = (async () => {
+      for (const browser of browsers) {
+        try {
+          await browser.close();
+          this.stats.totalBrowsersClosed++;
+        } catch (error) {
+          console.warn(`⚠️ Error closing browser:`, error.message);
+        }
+      }
+    })();
+    this.closingPromise = closing;
+    await closing;
+    if (this.closingPromise === closing) this.closingPromise = null;
+
+    console.log(`✅ All Playwright browsers closed (${browsers.length})`);
   }
 
   async restart() {
     console.log('🔄 Restarting Playwright browser pool...');
-    await this.closeAll();
+    await this.closeAll({ keepWaiters: true });
     await this.initialize();
     console.log('✅ Playwright browser pool restarted');
   }
@@ -778,11 +867,12 @@ class PlaywrightPoolService {
 
     console.log('\n🔧 [Playwright] Step 3: Rebuilding browser pool...');
 
-    // Reset pool state
+    // Reset pool state. Waiting requests are kept so Step 4 can serve them with the new browsers
+    // (clearing the queue here left them hanging until their acquire timeout).
+    this.generation++;
     this.browsers = [];
     this.availableBrowsers = [];
     this.busyBrowsers.clear();
-    this.waitingQueue = [];
     this.pageCountPerBrowser.clear();
 
     // Rebuild pool
@@ -811,10 +901,11 @@ class PlaywrightPoolService {
     // Serve all waiting requests with fresh browsers
     let served = 0;
     while (this.waitingQueue.length > 0 && this.availableBrowsers.length > 0) {
-      const resolve = this.waitingQueue.shift();
       const browser = this.availableBrowsers.shift();
-      this.busyBrowsers.add(browser);
-      resolve(browser);
+      if (!this.handToWaiter(browser)) {
+        this.availableBrowsers.unshift(browser);
+        break;
+      }
       served++;
     }
 

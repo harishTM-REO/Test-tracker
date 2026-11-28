@@ -142,14 +142,41 @@ class AdobeTarget1_0Service {
         }
     }
 
+    /**
+     * Close all pooled browsers at the end of a job so every file starts with a full, fresh pool
+     * and no browser memory is held between files. Skipped while another job is still running,
+     * because the pool is shared. The next acquireBrowser() relaunches the pool.
+     */
+    static async resetBrowserPoolIfIdle() {
+        try {
+            // currentRunningJobs still counts the job that is finishing
+            if (jobQueue.currentRunningJobs > 1) {
+                console.log(`♻️ Skipping browser pool reset: ${jobQueue.currentRunningJobs - 1} other job(s) still running`);
+                return;
+            }
+            console.log('♻️ Job finished - closing browser pool so the next job starts fresh');
+            await browserPool.closeAll();
+        } catch (error) {
+            console.error('⚠️ Failed to reset browser pool after job:', error.message);
+        }
+    }
+
     static async initialize() {
         try {
             console.log('\n🚀 Initializing Adobe Target 1.0 Service...');
             jobQueue.registerWorker('adobe-target-1.0-scraping', async (jobData, progressCallback) => {
-                return await AdobeTarget1_0Service.prototype.performScraping.call(new AdobeTarget1_0Service(), jobData, progressCallback);
+                try {
+                    return await AdobeTarget1_0Service.prototype.performScraping.call(new AdobeTarget1_0Service(), jobData, progressCallback);
+                } finally {
+                    await AdobeTarget1_0Service.resetBrowserPoolIfIdle();
+                }
             });
             jobQueue.registerWorker('adobe-target-1.0-rescraping', async (jobData, progressCallback) => {
-                return await AdobeTarget1_0Service.prototype.performReScraping.call(new AdobeTarget1_0Service(), jobData, progressCallback);
+                try {
+                    return await AdobeTarget1_0Service.prototype.performReScraping.call(new AdobeTarget1_0Service(), jobData, progressCallback);
+                } finally {
+                    await AdobeTarget1_0Service.resetBrowserPoolIfIdle();
+                }
             });
             jobQueue.registerWorker('optimizely-validation', async (jobData, progressCallback) => {
                 return await OptimizelyValidationService.performValidation(jobData, progressCallback);
@@ -834,45 +861,72 @@ class AdobeTarget1_0Service {
     }
 
     /**
-     * ✅ NEW: Live crawl that returns browser/page references for timeout cleanup
+     * Live crawl that registers its browser/context/page on `handle` as soon as they exist, so
+     * the caller's timeout can clean them up. `handle.cleanup()` closes the page and context and
+     * releases the browser exactly once, whoever calls it first (this method when it finishes,
+     * or the caller's timeout).
      */
-    async _liveCrawlWithCleanup(url, timeout) {
+    async _liveCrawlWithCleanup(url, handle) {
         const normalizedUrl = normalizeUrl(url);
         if (!normalizedUrl) {
             throw new Error(`Invalid URL for live crawl: ${url}`);
         }
 
-        // Acquire browser manually instead of using withBrowser
         const browser = await browserPool.acquireBrowser();
-        const context = await browser.newContext();
-        const page = await context.newPage();
-
-        const navigationTimeout = 120000; // 2 minutes
-        page.setDefaultNavigationTimeout(navigationTimeout);
-        page.setDefaultTimeout(navigationTimeout);
+        handle.browser = browser;
+        if (handle.released) {
+            // The caller timed out while we were waiting for a browser - give it straight back
+            browserPool.releaseBrowser(browser);
+            return { urls: [], error: 'Timed out before a browser was available' };
+        }
 
         try {
+            // If the caller's timeout fires while these are being created, the browser has
+            // already been released, so close what we just made instead of leaving it open
+            const context = await browser.newContext();
+            if (handle.released) {
+                await context.close().catch(() => { });
+                return { urls: [], error: 'Timed out while opening the page' };
+            }
+            handle.context = context;
+            const page = await context.newPage();
+            if (handle.released) {
+                await page.close().catch(() => { });
+                await context.close().catch(() => { });
+                return { urls: [], error: 'Timed out while opening the page' };
+            }
+            handle.page = page;
+
+            const navigationTimeout = 120000; // 2 minutes
+            page.setDefaultNavigationTimeout(navigationTimeout);
+            page.setDefaultTimeout(navigationTimeout);
+
             // Use a more lenient waiting strategy
             await page.goto(normalizedUrl, { waitUntil: 'domcontentloaded', timeout: navigationTimeout });
 
             // Wait for a bit to let JS run
             await new Promise(r => setTimeout(r, 5000));
 
-            await page.evaluate(async () => {
+            // Scroll to trigger lazy-loaded links. Capped so infinite-scroll pages (where
+            // scrollHeight keeps growing) can't keep the browser busy until the 3-minute timeout.
+            const maxScrollPx = parseInt(process.env.LIVE_CRAWL_MAX_SCROLL_PX) || 20000;
+            const maxScrollMs = parseInt(process.env.LIVE_CRAWL_MAX_SCROLL_MS) || 15000;
+            await page.evaluate(async ({ maxScrollPx, maxScrollMs }) => {
                 await new Promise((resolve) => {
                     let totalHeight = 0;
                     const distance = 100;
+                    const startedAt = Date.now();
                     const timer = setInterval(() => {
-                        const scrollHeight = document.body.scrollHeight;
+                        const scrollHeight = document.body ? document.body.scrollHeight : 0;
                         window.scrollBy(0, distance);
                         totalHeight += distance;
-                        if (totalHeight >= scrollHeight) {
+                        if (totalHeight >= scrollHeight || totalHeight >= maxScrollPx || Date.now() - startedAt >= maxScrollMs) {
                             clearInterval(timer);
                             resolve();
                         }
                     }, 100);
                 });
-            });
+            }, { maxScrollPx, maxScrollMs });
 
             await new Promise(r => setTimeout(r, 1000));
 
@@ -895,26 +949,13 @@ class AdobeTarget1_0Service {
                 return [...links];
             });
 
-            // Successfully completed - clean up and release browser
-            await page.close();
-            await context.close();
-            browserPool.releaseBrowser(browser);
-
-            return {
-                urls,
-                browser: null,  // Already released
-                context: null,  // Already closed
-                page: null      // Already closed
-            };
+            return { urls };
         } catch (error) {
-            // Error occurred - return references for cleanup by caller
-            return {
-                urls: [],
-                browser: browser,
-                context: context,
-                page: page,
-                error: error.message
-            };
+            // Previously the browser was handed back to the caller here, which never released it:
+            // one browser leaked per failed crawl until the pool ran dry
+            return { urls: [], error: error.message };
+        } finally {
+            await handle.cleanup();
         }
     }
 
@@ -927,9 +968,23 @@ class AdobeTarget1_0Service {
 
         let timeoutOccurred = false;
         let timeoutHandle = null;
-        let currentBrowser = null;
-        let currentContext = null;
-        let currentPage = null;
+
+        // Browser resources of the live crawl. The crawl fills these in as soon as it has them,
+        // so the timeout below can close them even while the crawl is still running.
+        // cleanup() runs at most once, so the browser is never released twice.
+        const crawlHandle = {
+            browser: null,
+            context: null,
+            page: null,
+            released: false,
+            cleanup: async () => {
+                if (crawlHandle.released) return;
+                crawlHandle.released = true;
+                if (crawlHandle.page) await crawlHandle.page.close().catch(() => { });
+                if (crawlHandle.context) await crawlHandle.context.close().catch(() => { });
+                if (crawlHandle.browser) browserPool.releaseBrowser(crawlHandle.browser);
+            }
+        };
 
         try {
             console.log(`    ➤ Step 1: Prioritizing URL with ${PRIORITIZATION_TIMEOUT / 1000}s timeout...`);
@@ -937,13 +992,10 @@ class AdobeTarget1_0Service {
             const prioritizationPromise = (async () => {
                 console.log(`    ➤ Step 1a: Live-crawling ${url} to gather URLs...`);
 
-                // Modified _liveCrawl to return browser/context/page references
-                const liveCrawlResult = await this._liveCrawlWithCleanup(url, 60000);
-
-                // Store references for cleanup on timeout
-                currentBrowser = liveCrawlResult.browser;
-                currentContext = liveCrawlResult.context;
-                currentPage = liveCrawlResult.page;
+                const liveCrawlResult = await this._liveCrawlWithCleanup(url, crawlHandle);
+                if (liveCrawlResult.error) {
+                    console.log(`    ⚠️ Live crawl failed for ${url}: ${liveCrawlResult.error}`);
+                }
 
                 const collectedUrls = liveCrawlResult.urls;
 
@@ -976,28 +1028,20 @@ class AdobeTarget1_0Service {
             const timeoutPromise = new Promise((_, reject) => {
                 timeoutHandle = setTimeout(async () => {
                     timeoutOccurred = true;
+                    // Reject before cleaning up: closing the page makes the crawl return early,
+                    // and the race must already be settled as a timeout by then
+                    reject(new Error(`Prioritization timeout after ${PRIORITIZATION_TIMEOUT / 1000}s`));
 
                     // ✅ CRITICAL: Forcefully close browser resources IMMEDIATELY on timeout
                     console.log(`    🛑 Timeout fired - forcefully closing browser resources...`);
                     try {
-                        if (currentPage) {
-                            await currentPage.close().catch(() => { });
-                            console.log(`       ✅ Page closed`);
-                        }
-                        if (currentContext) {
-                            await currentContext.close().catch(() => { });
-                            console.log(`       ✅ Context closed`);
-                        }
-                        if (currentBrowser) {
-                            // Release browser back to pool (don't close it)
-                            browserPool.releaseBrowser(currentBrowser);
-                            console.log(`       ✅ Browser released back to pool`);
-                        }
+                        // Closing the page makes the in-flight crawl fail fast; the browser goes
+                        // back to the pool (or is released by the crawl once it gets one)
+                        await crawlHandle.cleanup();
+                        console.log(`       ✅ Crawl page closed and browser released`);
                     } catch (cleanupError) {
                         console.log(`       ⚠️ Error during immediate cleanup: ${cleanupError.message}`);
                     }
-
-                    reject(new Error(`Prioritization timeout after ${PRIORITIZATION_TIMEOUT / 1000}s`));
                 }, PRIORITIZATION_TIMEOUT);
             });
 
@@ -1015,18 +1059,7 @@ class AdobeTarget1_0Service {
 
             // ✅ CLEANUP: Additional cleanup of any remaining resources
             try {
-                if (currentPage && !currentPage.isClosed()) {
-                    await currentPage.close().catch(() => { });
-                    console.log(`    🧹 Cleaned up page`);
-                }
-                if (currentContext) {
-                    await currentContext.close().catch(() => { });
-                    console.log(`    🧹 Cleaned up context`);
-                }
-                if (currentBrowser) {
-                    browserPool.releaseBrowser(currentBrowser);
-                    console.log(`    🧹 Browser released to pool`);
-                }
+                await crawlHandle.cleanup();
             } catch (cleanupError) {
                 console.log(`    ⚠️ Error during final cleanup: ${cleanupError.message}`);
             }
