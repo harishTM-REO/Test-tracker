@@ -110,6 +110,10 @@
               <span class="date-label">Uploaded:</span>
               <span class="date-value">{{ formatDate(dataset.createdAt) }}</span>
             </div>
+            <div v-if="getScrapingDuration(dataset)" class="date-info">
+              <span class="date-label">{{ dataset.scrapingStatus === 'in_progress' ? 'Running for:' : 'Time taken:' }}</span>
+              <span class="date-value">{{ getScrapingDuration(dataset) }}</span>
+            </div>
             <div v-if="dataset.description" class="dataset-description">
               {{ dataset.description }}
             </div>
@@ -219,6 +223,28 @@ export default {
       if (!dateString) return 'Unknown'
       const date = new Date(dateString)
       return date.toLocaleDateString() + ' ' + date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+    },
+
+    // Scrape duration as e.g. "3hrs20m". Finished scrapes use start -> completed time;
+    // a running scrape shows time so far. Returns null when there is nothing to show.
+    getScrapingDuration(dataset) {
+      if (!dataset.scrapingStartedAt) return null
+      const status = dataset.scrapingStatus
+      let end
+      if (status === 'in_progress') {
+        end = Date.now()
+      } else if ((status === 'completed' || status === 'failed') && dataset.scrapingCompletedAt) {
+        end = new Date(dataset.scrapingCompletedAt).getTime()
+      } else {
+        return null
+      }
+      const ms = end - new Date(dataset.scrapingStartedAt).getTime()
+      if (!(ms >= 0)) return null
+      const totalMinutes = Math.floor(ms / 60000)
+      if (totalMinutes < 1) return '<1m'
+      const hours = Math.floor(totalMinutes / 60)
+      const minutes = totalMinutes % 60
+      return hours > 0 ? `${hours}hrs${minutes}m` : `${minutes}m`
     },
 
     getScrapingStatusText(status) {

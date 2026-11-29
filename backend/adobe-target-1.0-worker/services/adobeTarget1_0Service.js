@@ -525,6 +525,8 @@ class AdobeTarget1_0Service {
             let dataset = await Dataset.findById(datasetId);
             if (dataset) {
                 dataset.scrapingStatus = 'in_progress';
+                dataset.scrapingStartedAt = new Date();
+                dataset.scrapingCompletedAt = null;
                 dataset.scrapingError = null;
                 dataset.scrapingLastUpdate = new Date();
                 await dataset.save();
@@ -730,6 +732,7 @@ class AdobeTarget1_0Service {
             dataset = await Dataset.findById(datasetId);
             if (dataset) {
                 dataset.scrapingStatus = 'completed';
+                dataset.scrapingCompletedAt = new Date();
                 dataset.scrapingLastUpdate = new Date();
                 dataset.scrapingStats = {
                     totalUrls: urlsToRescrape.length,
@@ -783,6 +786,7 @@ class AdobeTarget1_0Service {
                 const dataset = await Dataset.findById(datasetId);
                 if (dataset) {
                     dataset.scrapingStatus = 'failed';
+                    dataset.scrapingCompletedAt = new Date();
                     dataset.scrapingError = error.message;
                     dataset.scrapingLastUpdate = new Date();
                     await dataset.save();
