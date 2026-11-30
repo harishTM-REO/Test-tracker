@@ -384,7 +384,16 @@ class AdobeScraperService {
                 let page = null;
 
                 try {
-                    page = await createPage(browser);
+                    try {
+                        page = await createPage(browser);
+                    } catch (createError) {
+                        // Replace a frozen/dead browser on release so the next URL doesn't hit it too
+                        if (/BROWSER_UNRESPONSIVE|BROWSER_DEAD/.test(createError.message || '') &&
+                            typeof this.browserPool.markForRestart === 'function') {
+                            this.browserPool.markForRestart(browser);
+                        }
+                        throw createError;
+                    }
 
                     // Track page usage for restart logic
                     try {
@@ -653,7 +662,16 @@ class AdobeScraperService {
                 let page = null;
 
                 try {
-                    page = await createPage(browser);
+                    try {
+                        page = await createPage(browser);
+                    } catch (createError) {
+                        // Replace a frozen/dead browser on release so the next URL doesn't hit it too
+                        if (/BROWSER_UNRESPONSIVE|BROWSER_DEAD/.test(createError.message || '') &&
+                            typeof this.browserPool.markForRestart === 'function') {
+                            this.browserPool.markForRestart(browser);
+                        }
+                        throw createError;
+                    }
 
                     // Track page usage for restart logic
                     try {

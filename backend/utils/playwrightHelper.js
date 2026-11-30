@@ -7,11 +7,28 @@
  * Create a new page with timeout protection
  */
 async function createPage(browser, maxAttempts = 2) {
+  // An unresponsive Chromium never answers newPage(), and without a timeout the whole
+  // job waited forever (AT 1.0 dataset stuck for hours with CPU at 0).
+  const createTimeout = parseInt(process.env.PAGE_CREATE_TIMEOUT) || 20000;
+
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    let timer = null;
+    let timedOut = false;
+    let pagePromise = null;
     try {
       console.log(`[createPage] attempt ${attempt}/${maxAttempts} - creating page`);
 
-      const page = await browser.newPage();
+      pagePromise = browser.newPage();
+      const page = await Promise.race([
+        pagePromise,
+        new Promise((_, reject) => {
+          timer = setTimeout(() => {
+            timedOut = true;
+            reject(new Error(`BROWSER_UNRESPONSIVE: newPage() timed out after ${createTimeout}ms`));
+          }, createTimeout);
+        })
+      ]);
+      clearTimeout(timer);
 
       // Set default timeouts (compatible with both Puppeteer and Playwright)
       if (typeof page.setDefaultTimeout === 'function') {
@@ -24,7 +41,7 @@ async function createPage(browser, maxAttempts = 2) {
       // Set viewport (compatible with both Puppeteer and Playwright)
       const viewportConfig = { width: 1920, height: 1080 };
       if (typeof page.setViewportSize === 'function') {
-        // Playwright
+        // Playwright (bounded by the page default timeout set above)
         await page.setViewportSize(viewportConfig);
       } else if (typeof page.setViewport === 'function') {
         // Puppeteer
@@ -34,7 +51,16 @@ async function createPage(browser, maxAttempts = 2) {
       console.log(`[createPage] ✅ Page created successfully`);
       return page;
     } catch (error) {
+      clearTimeout(timer);
       console.log(`[createPage] attempt ${attempt} failed: ${error.message}`);
+
+      if (timedOut) {
+        // If the browser answers late, close the orphaned page instead of leaking it
+        pagePromise.then(late => late && late.close().catch(() => {}), () => {});
+        // Retrying on the same browser would hang again - let the caller replace it
+        console.error(`[createPage] ❌ Browser is unresponsive - giving up on this browser`);
+        throw error;
+      }
 
       // ✅ FIX: If browser is dead/crashed, fail immediately without retry
       const isBrowserDead = error.message?.includes('Target page, context or browser has been closed') ||

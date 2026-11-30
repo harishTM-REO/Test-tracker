@@ -430,6 +430,17 @@ class PlaywrightPoolService {
     return newCount;
   }
 
+  /**
+   * Flag a browser as unhealthy so it is closed and replaced when it is released,
+   * instead of going back to the pool and freezing the next caller too.
+   */
+  markForRestart(browser) {
+    if (!this.isManagedBrowser(browser)) return;
+    const browserIndex = this.browsers.indexOf(browser);
+    console.warn(`⚠️ Browser ${browserIndex + 1} is unresponsive - it will be replaced when released`);
+    this.pageCountPerBrowser.set(browser, Math.max(this.pageCountPerBrowser.get(browser) || 0, this.maxPagesBeforeRestart));
+  }
+
   async scheduleAsyncRestart(browser) {
     const browserIndex = this.browsers.indexOf(browser);
     const generation = this.generation;
@@ -444,9 +455,23 @@ class PlaywrightPoolService {
         console.log(`   🗑️ Removed old browser from available pool (was at index ${oldBrowserIndex})`);
       }
 
-      // Close browser completely
-      await browser.close();
-      console.log(`   ✅ Browser ${browserIndex + 1} closed completely`);
+      // Close browser completely. A frozen Chromium may never answer close(), so don't
+      // let it hold the slot forever - give up on it and carry on with the relaunch.
+      const CLOSE_TIMEOUT = parseInt(process.env.BROWSER_CLOSE_TIMEOUT) || 15000;
+      let closeTimer = null;
+      try {
+        await Promise.race([
+          browser.close(),
+          new Promise((_, reject) => {
+            closeTimer = setTimeout(() => reject(new Error(`close() timed out after ${CLOSE_TIMEOUT}ms`)), CLOSE_TIMEOUT);
+          })
+        ]);
+        console.log(`   ✅ Browser ${browserIndex + 1} closed completely`);
+      } catch (closeError) {
+        console.warn(`   ⚠️ Browser ${browserIndex + 1} did not close cleanly (${closeError.message}) - replacing it anyway`);
+      } finally {
+        clearTimeout(closeTimer);
+      }
 
       // Wait for memory to be reclaimed
       await new Promise(resolve => setTimeout(resolve, 1000));

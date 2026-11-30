@@ -1227,8 +1227,24 @@ class AdobeTarget1_0Service {
                 const batch = top25Urls.slice(i, i + concurrency);
                 console.log(`    📍 Scraping batch ${Math.floor(i / concurrency) + 1}/${Math.ceil(top25Urls.length / concurrency)}: URLs ${i + 1}-${Math.min(i + concurrency, top25Urls.length)}`);
 
+                // Safety net: one URL that never returns (e.g. a frozen browser) used to block
+                // Promise.all below - and the whole job - until the 48h worker timeout.
+                const TOP_URL_SCRAPE_TIMEOUT = parseInt(process.env.TOP_URL_SCRAPE_TIMEOUT) || 120000;
+                const scrapeWithTimeout = (url) => {
+                    let timer = null;
+                    return Promise.race([
+                        AdobeScraperService.scrapeAdobeTargetExperiments(url),
+                        new Promise((_, reject) => {
+                            timer = setTimeout(() => {
+                                console.error(`      ⏰ Scrape timed out after ${TOP_URL_SCRAPE_TIMEOUT / 1000}s, skipping: ${url}`);
+                                reject(new Error(`Scrape timed out after ${TOP_URL_SCRAPE_TIMEOUT}ms`));
+                            }, TOP_URL_SCRAPE_TIMEOUT);
+                        })
+                    ]).finally(() => clearTimeout(timer));
+                };
+
                 const batchPromises = batch.map(urlItem =>
-                    AdobeScraperService.scrapeAdobeTargetExperiments(urlItem.url)
+                    scrapeWithTimeout(urlItem.url)
                         .then(scrapingResult => {
                             // FIX: The scraper returns adobeTarget at top level, not in scrapingResult.data
                             const adobeTargetData = scrapingResult.adobeTarget || {};
