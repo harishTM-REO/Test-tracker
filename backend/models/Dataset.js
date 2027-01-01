@@ -348,6 +348,12 @@ const datasetSchema = new mongoose.Schema({
     successfulScans: { type: Number, default: 0 },
     failedScans: { type: Number, default: 0 },
     optimizelyDetected: { type: Number, default: 0 },
+    // Per-tool detection counts. These used to be written by the scrapers but were silently
+    // dropped because the schema didn't declare them. No default, so datasets scraped before
+    // this change read as "not recorded" instead of a misleading 0.
+    abTastyDetected: { type: Number },
+    adobeTargetDetected: { type: Number },        // pages with Adobe Target (AT 1.0: across top-25 pages)
+    adobeTargetSitesDetected: { type: Number },   // AT 1.0: companies with Adobe Target on at least one page
     totalExperiments: { type: Number, default: 0 },
     duration: { type: String, default: null },
     currentPass: { type: String, default: null }, // 'Pass 1/3', 'Pass 2/3', 'Pass 3/3'

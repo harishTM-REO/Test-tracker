@@ -159,11 +159,39 @@ class AdobeTarget1_0Service {
         } catch (error) {
             console.error('⚠️ Failed to reset browser pool after job:', error.message);
         }
+        AdobeTarget1_0Service.logProcessStats('after job');
+    }
+
+    /**
+     * Log how many processes/threads the container holds (Linux only). With the pool closed
+     * these should be near zero; a growing zombie count means exited Chromium processes are
+     * not being reaped, which eventually stops Chromium from launching at all.
+     */
+    static logProcessStats(when) {
+        if (process.platform !== 'linux') return;
+        try {
+            const fs = require('fs');
+            let total = 0, zombies = 0, chrome = 0, threads = 0;
+            for (const pid of fs.readdirSync('/proc')) {
+                if (!/^\d+$/.test(pid)) continue;
+                let status;
+                try { status = fs.readFileSync(`/proc/${pid}/status`, 'utf8'); } catch { continue; }
+                total++;
+                if (/^State:\s+Z/m.test(status)) zombies++;
+                if (/^Name:\s+chrom/m.test(status)) chrome++;
+                const t = status.match(/^Threads:\s+(\d+)/m);
+                if (t) threads += parseInt(t[1], 10);
+            }
+            console.log(`🧮 Process stats (${when}): pid1=${process.pid === 1 ? 'node' : 'init'}, processes=${total}, zombies=${zombies}, chromium=${chrome}, threads=${threads}`);
+        } catch (error) {
+            console.warn(`⚠️ Could not read process stats: ${error.message}`);
+        }
     }
 
     static async initialize() {
         try {
             console.log('\n🚀 Initializing Adobe Target 1.0 Service...');
+            AdobeTarget1_0Service.logProcessStats('startup');
             jobQueue.registerWorker('adobe-target-1.0-scraping', async (jobData, progressCallback) => {
                 try {
                     return await AdobeTarget1_0Service.prototype.performScraping.call(new AdobeTarget1_0Service(), jobData, progressCallback);
@@ -254,6 +282,10 @@ class AdobeTarget1_0Service {
 
             progressCallback(5, { message: 'Starting workflow with batch processing' });
 
+            // Companies (input URLs) with Adobe Target on at least one of their top pages -
+            // shown on the dataset card as "Adobe Target Sites"
+            let adobeTargetSitesDetected = 0;
+
             // ========== PROCESS URLS IN BATCHES ==========
             for (let batchIndex = 0; batchIndex < urls.length; batchIndex += BATCH_SIZE) {
                 const batch = urls.slice(batchIndex, batchIndex + BATCH_SIZE);
@@ -327,6 +359,9 @@ class AdobeTarget1_0Service {
                         batchStats.totalTop25UrlsFailed += scrapingResults.summary.failedScrapedUrls;
                         batchStats.adobeTargetDetectedCount += scrapingResults.summary.adobeTargetDetectedInTop25;
                         batchStats.totalExperimentsFound += scrapingResults.summary.totalExperimentsInTop25;
+                        if (scrapingResults.summary.adobeTargetDetectedInTop25 > 0) {
+                            adobeTargetSitesDetected += 1;
+                        }
 
                         batchWorkflowResults.push(workflowResult);
 
@@ -409,6 +444,7 @@ class AdobeTarget1_0Service {
                         successfulScans: result.overallStats.totalTop25UrlsSuccessful,
                         failedScans: result.overallStats.totalTop25UrlsFailed,
                         adobeTargetDetected: result.overallStats.adobeTargetDetectedCount,
+                        adobeTargetSitesDetected,
                         totalExperiments: result.overallStats.totalExperimentsFound,
                         duration: null
                     };
@@ -450,6 +486,7 @@ class AdobeTarget1_0Service {
                     successfulScans: result.overallStats.totalTop25UrlsSuccessful,
                     failedScans: result.overallStats.totalTop25UrlsFailed,
                     adobeTargetDetected: result.overallStats.adobeTargetDetectedCount,
+                    adobeTargetSitesDetected,
                     totalExperiments: result.overallStats.totalExperimentsFound
                 });
                 console.log('✅ Dataset status updated to completed');
@@ -578,6 +615,7 @@ class AdobeTarget1_0Service {
                 totalTop25UrlsSuccessful: 0,
                 totalTop25UrlsFailed: 0,
                 adobeTargetDetectedCount: 0,
+                adobeTargetSitesDetected: 0,
                 totalExperimentsFound: 0,
                 uniqueExperimentIds: new Set(),
                 uniqueActivityIds: new Set()
@@ -639,6 +677,9 @@ class AdobeTarget1_0Service {
                         rescrapeStats.totalTop25UrlsFailed += scrapingResults.summary.failedScrapedUrls;
                         rescrapeStats.adobeTargetDetectedCount += scrapingResults.summary.adobeTargetDetectedInTop25;
                         rescrapeStats.totalExperimentsFound += scrapingResults.summary.totalExperimentsInTop25;
+                        if (scrapingResults.summary.adobeTargetDetectedInTop25 > 0) {
+                            rescrapeStats.adobeTargetSitesDetected += 1;
+                        }
 
                         // Track unique IDs
                         if (scrapingResults.summary.uniqueExperimentIds) {
@@ -741,6 +782,7 @@ class AdobeTarget1_0Service {
                     successfulScans: rescrapeStats.totalTop25UrlsSuccessful,
                     failedScans: rescrapeStats.totalTop25UrlsFailed,
                     adobeTargetDetected: rescrapeStats.adobeTargetDetectedCount,
+                    adobeTargetSitesDetected: rescrapeStats.adobeTargetSitesDetected,
                     totalExperiments: rescrapeStats.totalExperimentsFound
                 };
                 await dataset.save();
@@ -1059,6 +1101,11 @@ class AdobeTarget1_0Service {
             return result;
 
         } catch (error) {
+            // A prioritization that fails early must not leave its timer running: it used to fire
+            // 180s later for every failed URL (hundreds of "Timeout fired" lines in a burst)
+            if (timeoutHandle) {
+                clearTimeout(timeoutHandle);
+            }
             console.error(`    ❌ Prioritization failed for ${url}:`, error.message);
 
             // ✅ CLEANUP: Additional cleanup of any remaining resources

@@ -83,8 +83,11 @@
             </div>
             
             <div v-if="dataset.scrapingStatus === 'completed' && dataset.scrapingStats && !isValidationDataset(dataset)" class="stat-row">
-              <span class="stat-label">Optimizely Sites:</span>
-              <span class="stat-value optimizely">{{ dataset.scrapingStats.optimizelyDetected || 0 }}</span>
+              <span class="stat-label">{{ getDetectionStat(dataset).label }}:</span>
+              <span
+                class="stat-value optimizely"
+                :title="getDetectionStat(dataset).value === null ? 'Not recorded for this dataset - re-scrape to get this count' : ''"
+              >{{ getDetectionStat(dataset).value === null ? '—' : getDetectionStat(dataset).value }}</span>
             </div>
             <div 
               v-if="isValidationDataset(dataset) && getValidationSummary(dataset)" 
@@ -267,6 +270,23 @@ export default {
         'failed': 'status-failed'
       }
       return classMap[status] || 'status-unknown'
+    },
+
+    // Detection count for the tool this dataset was scraped for (the card used to always
+    // say "Optimizely Sites"). value is null when the count wasn't recorded (older datasets).
+    getDetectionStat(dataset) {
+      const stats = dataset?.scrapingStats || {}
+      const byTool = {
+        'Optimizely': { label: 'Optimizely Sites', field: 'optimizelyDetected' },
+        'Optimizely Edge': { label: 'Optimizely Sites', field: 'optimizelyDetected' },
+        'AbTasty': { label: 'AB Tasty Sites', field: 'abTastyDetected' },
+        'Adobe Target': { label: 'Adobe Target Sites', field: 'adobeTargetDetected' },
+        'Adobe Target 1.0': { label: 'Adobe Target Sites', field: 'adobeTargetSitesDetected' },
+        'Adobe Target 1.0 Revalidation': { label: 'Adobe Target Sites', field: 'adobeTargetSitesDetected' }
+      }
+      const entry = byTool[dataset?.toolType] || { label: `${dataset?.toolType || 'Tool'} Sites`, field: null }
+      const raw = entry.field ? stats[entry.field] : undefined
+      return { label: entry.label, value: typeof raw === 'number' ? raw : null }
     },
 
     isValidationDataset(dataset) {
