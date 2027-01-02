@@ -70,11 +70,13 @@ class JobQueue {
   completeJob(jobId, result) {
     const job = this.jobs.get(jobId);
     if (job) {
+      // A job that cleanup() already failed for running too long is no longer counted
+      const wasRunning = job.status === 'running';
       job.status = 'completed';
       job.progress = 100;
       job.result = result;
       job.completedAt = new Date();
-      this.currentRunningJobs--;
+      if (wasRunning) this.currentRunningJobs--;
       this.processQueue(); // Start next job if available
     }
   }
@@ -85,10 +87,11 @@ class JobQueue {
   async failJob(jobId, error) {
     const job = this.jobs.get(jobId);
     if (job) {
+      const wasRunning = job.status === 'running';
       job.status = 'failed';
       job.error = error;
       job.completedAt = new Date();
-      this.currentRunningJobs--;
+      if (wasRunning) this.currentRunningJobs--;
       
       // For dataset scraping jobs, also update the dataset status
       if (job.type === 'dataset-scraping' && job.data?.datasetId) {
@@ -156,14 +159,22 @@ class JobQueue {
           this.updateJobProgress(pendingJob.id, progress, partialResult);
         });
 
+        // Cleared when the worker finishes: a pending 48h timer kept the finished job
+        // (its data and result) in memory for 48 hours.
+        let workerTimer = null;
         const timeoutPromise = new Promise((_, reject) => {
-          setTimeout(() => {
+          workerTimer = setTimeout(() => {
             reject(new Error(`Worker execution timeout after ${workerTimeoutHours} hours`));
           }, workerTimeoutMs);
         });
 
         // Race between worker completion and timeout
-        const result = await Promise.race([workerPromise, timeoutPromise]);
+        let result;
+        try {
+          result = await Promise.race([workerPromise, timeoutPromise]);
+        } finally {
+          clearTimeout(workerTimer);
+        }
 
         this.completeJob(pendingJob.id, result);
         console.log(`Job ${pendingJob.id} completed successfully`);

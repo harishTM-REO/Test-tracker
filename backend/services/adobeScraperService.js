@@ -594,10 +594,11 @@ class AdobeScraperService {
                 // Navigate to the URL to trigger Adobe Target requests
                 console.log(`🌐 Navigating to: ${url}`);
 
-                // Fire-and-forget navigation - we only care about network requests, not page load
-                sharedPage.goto(url, { waitUntil: 'commit', timeout: 10000, ignoreHTTPSErrors: true }).catch(() => {
-                    // Ignore navigation errors - we only need the network request
-                });
+                // Don't wait for navigation - we only care about network requests, not page load.
+                // Keep the outcome though: if nothing is detected and the page never loaded (DNS
+                // error, block, timeout), the URL failed - it must not be recorded as "no AT".
+                const navigationOutcome = sharedPage.goto(url, { waitUntil: 'commit', timeout: 10000, ignoreHTTPSErrors: true })
+                    .then(() => null, (navError) => navError);
 
                 // Wait for Adobe Target network request OR extended timeout (whichever comes first)
                 // ✅ FIX: Increased timeout from 1.5s to 5s to capture delayed Adobe Target API calls
@@ -624,6 +625,16 @@ class AdobeScraperService {
 
                 // Now extract the data
                 const experimentData = await this.extractAdobeTargetData(sharedPage, Promise.resolve(mboxData));
+
+                if (!experimentData.hasAdobeTarget && !mboxData) {
+                    const navigationError = await navigationOutcome; // settles within goto's 10s timeout
+                    if (navigationError) {
+                        throw new Error(`Page did not load: ${navigationError.message.split('\n')[0]}`);
+                    }
+                    if (experimentData.evaluateError) {
+                        throw new Error(`Could not check page: ${experimentData.evaluateError}`);
+                    }
+                }
 
                 // ... (rest of the existing logic for captcha, cookies, etc. remains the same) ...
 
@@ -912,7 +923,7 @@ class AdobeScraperService {
             ]).catch(error => {
                 // If evaluate fails (e.g., browser crashed), return default data
                 console.warn(`⚠️ Page evaluate failed: ${error.message}`);
-                return { hasAdobeTarget: false, experiments: [], experimentCount: 0 };
+                return { hasAdobeTarget: false, experiments: [], experimentCount: 0, evaluateError: error.message };
             });
             if (mboxPromise) {
                 try {

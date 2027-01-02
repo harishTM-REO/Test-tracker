@@ -348,6 +348,21 @@ class AdobeTarget1_0Service {
                         console.log(`  ➤ Step 3: Scraping Adobe Target from top 25 URLs...`);
                         const scrapingResults = await this.scrapeTop25Urls(categorizationResult, options);
 
+                        // A site only counts as completed if at least one of its pages was checked.
+                        // Otherwise (homepage didn't load, categorization failed, every page failed)
+                        // it is failed, so it isn't reported as "scanned, no Adobe Target".
+                        const siteError = !prioritizationResult.prioritizationSuccess
+                            ? (prioritizationResult.prioritizationError || 'Prioritization failed')
+                            : !categorizationResult.categorizationSuccess
+                                ? (categorizationResult.categorizationError || 'Categorization failed')
+                                : scrapingResults.summary.successfulScrapedUrls === 0
+                                    ? 'No pages could be checked'
+                                    : null;
+                        const siteStatus = siteError ? 'failed' : 'completed';
+                        if (siteError) {
+                            console.log(`  ⚠️ Site marked failed: ${siteError}`);
+                        }
+
                         // Create workflow result entry
                         const workflowResult = {
                             originalUrl: originalUrl,
@@ -355,7 +370,8 @@ class AdobeTarget1_0Service {
                             categorizationResult: categorizationResult,
                             topUrlsScrapingResults: scrapingResults.results,
                             summary: scrapingResults.summary,
-                            status: 'completed',
+                            status: siteStatus,
+                            ...(siteError ? { error: siteError } : {}),
                             completedAt: new Date()
                         };
 
@@ -366,14 +382,17 @@ class AdobeTarget1_0Service {
                         result.overallStats.failedCategorizations += categorizationResult.categorizationSuccess ? 0 : 1;
                         result.overallStats.totalTop25UrlsProcessed += scrapingResults.summary.totalTop25Urls;
                         result.overallStats.totalTop25UrlsSuccessful += scrapingResults.summary.successfulScrapedUrls;
-                        result.overallStats.totalTop25UrlsFailed += scrapingResults.summary.failedScrapedUrls;
+                        // A site with no pages to check still counts as one failed scan on the card
+                        result.overallStats.totalTop25UrlsFailed += scrapingResults.summary.failedScrapedUrls
+                            + (scrapingResults.summary.totalTop25Urls === 0 ? 1 : 0);
                         result.overallStats.adobeTargetDetectedCount += scrapingResults.summary.adobeTargetDetectedInTop25;
                         result.overallStats.totalExperimentsFound += scrapingResults.summary.totalExperimentsInTop25;
 
                         // Update batch stats
                         batchStats.totalTop25UrlsProcessed += scrapingResults.summary.totalTop25Urls;
                         batchStats.totalTop25UrlsSuccessful += scrapingResults.summary.successfulScrapedUrls;
-                        batchStats.totalTop25UrlsFailed += scrapingResults.summary.failedScrapedUrls;
+                        batchStats.totalTop25UrlsFailed += scrapingResults.summary.failedScrapedUrls
+                            + (scrapingResults.summary.totalTop25Urls === 0 ? 1 : 0);
                         batchStats.adobeTargetDetectedCount += scrapingResults.summary.adobeTargetDetectedInTop25;
                         batchStats.totalExperimentsFound += scrapingResults.summary.totalExperimentsInTop25;
                         if (scrapingResults.summary.adobeTargetDetectedInTop25 > 0) {
@@ -391,7 +410,8 @@ class AdobeTarget1_0Service {
                             datasetId,
                             datasetName,
                             summary: scrapingResults.summary,
-                            status: 'completed',
+                            status: siteStatus,
+                            ...(siteError ? { error: siteError } : {}),
                             top25UrlsResults: scrapingResults.results
                         });
 
@@ -1066,7 +1086,18 @@ class AdobeTarget1_0Service {
                     console.log(`    ⚠️ Live crawl failed for ${url}: ${liveCrawlResult.error}`);
                 }
 
-                const collectedUrls = liveCrawlResult.urls;
+                const collectedUrls = liveCrawlResult.urls || [];
+
+                // A site whose homepage never loaded (DNS error, bot block, navigation timeout)
+                // has nothing to scan. Report it as failed instead of "0 URLs, no Adobe Target".
+                if (!timeoutOccurred && (liveCrawlResult.error || collectedUrls.length === 0)) {
+                    return {
+                        originalUrl: url,
+                        prioritizationSuccess: false,
+                        prioritizationError: liveCrawlResult.error || 'No URLs found on the homepage',
+                        prioritizedAt: new Date()
+                    };
+                }
 
                 // Check if timeout already occurred
                 if (timeoutOccurred) {
