@@ -411,7 +411,10 @@ class AdobeScraperService {
                 } finally {
                     if (page) {
                         try {
-                            await closePage(page);
+                            const closed = await closePage(page);
+                            if (closed === false && typeof this.browserPool.markForRestart === 'function') {
+                                this.browserPool.markForRestart(browser);
+                            }
                         } catch (e) {
                             console.warn('⚠️ [AdobeScraper] Error closing page after presence check:', e.message);
                         }
@@ -688,7 +691,10 @@ class AdobeScraperService {
                 } finally {
                     if (page) {
                         try {
-                            await closePage(page);
+                            const closed = await closePage(page);
+                            if (closed === false && typeof this.browserPool.markForRestart === 'function') {
+                                this.browserPool.markForRestart(browser);
+                            }
                         } catch (e) {
                             console.warn('⚠️ [AdobeScraper] Error closing page after scrape:', e.message);
                         }

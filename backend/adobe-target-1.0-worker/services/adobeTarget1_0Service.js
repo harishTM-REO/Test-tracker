@@ -36,6 +36,23 @@ const { urlPrioritizationService, urlDynamicCategorizationService, normalizeUrl 
 // Lazy-load ESM-only p-queue
 const PQueue = require('p-queue');
 
+// Rejects with a BROWSER_UNRESPONSIVE error if the promise hasn't settled in time. A frozen
+// Chromium never answers newContext()/newPage()/close(), so none of them may be awaited bare.
+const BROWSER_OP_TIMEOUT = parseInt(process.env.BROWSER_OP_TIMEOUT) || 15000;
+async function withBrowserTimeout(promise, label, ms = BROWSER_OP_TIMEOUT) {
+    let timer = null;
+    try {
+        return await Promise.race([
+            promise,
+            new Promise((_, reject) => {
+                timer = setTimeout(() => reject(new Error(`BROWSER_UNRESPONSIVE: ${label} timed out after ${ms}ms`)), ms);
+            })
+        ]);
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
 let puppeteer;
 try {
     // Assign to the outer 'puppeteer' variable
@@ -929,13 +946,13 @@ class AdobeTarget1_0Service {
         try {
             // If the caller's timeout fires while these are being created, the browser has
             // already been released, so close what we just made instead of leaving it open
-            const context = await browser.newContext();
+            const context = await withBrowserTimeout(browser.newContext(), 'newContext()');
             if (handle.released) {
                 await context.close().catch(() => { });
                 return { urls: [], error: 'Timed out while opening the page' };
             }
             handle.context = context;
-            const page = await context.newPage();
+            const page = await withBrowserTimeout(context.newPage(), 'newPage()');
             if (handle.released) {
                 await page.close().catch(() => { });
                 await context.close().catch(() => { });
@@ -1026,9 +1043,15 @@ class AdobeTarget1_0Service {
             cleanup: async () => {
                 if (crawlHandle.released) return;
                 crawlHandle.released = true;
-                if (crawlHandle.page) await crawlHandle.page.close().catch(() => { });
-                if (crawlHandle.context) await crawlHandle.context.close().catch(() => { });
-                if (crawlHandle.browser) browserPool.releaseBrowser(crawlHandle.browser);
+                // If the page or context won't close, the browser is frozen: have the pool
+                // replace it on release instead of handing it to the next site.
+                let frozen = false;
+                if (crawlHandle.page) await withBrowserTimeout(crawlHandle.page.close(), 'page.close()').catch((e) => { if (/BROWSER_UNRESPONSIVE/.test(e.message)) frozen = true; });
+                if (crawlHandle.context) await withBrowserTimeout(crawlHandle.context.close(), 'context.close()').catch((e) => { if (/BROWSER_UNRESPONSIVE/.test(e.message)) frozen = true; });
+                if (crawlHandle.browser) {
+                    if (frozen) browserPool.markForRestart(crawlHandle.browser);
+                    browserPool.releaseBrowser(crawlHandle.browser);
+                }
             }
         };
 

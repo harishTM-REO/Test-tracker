@@ -253,7 +253,7 @@ async function closePage(page) {
         new Promise((_, reject) => setTimeout(() => reject(new Error('Close timeout')), 3000))
       ]);
       console.log('[closePage] ✅ Page closed successfully');
-      return;
+      return true;
     } catch (error) {
       attempts++;
 
@@ -269,13 +269,19 @@ async function closePage(page) {
             const pageIndex = pages.indexOf(page);
             if (pageIndex > -1) {
               console.log('[closePage] 🔧 Attempting force-close via context...');
-              await context.close().catch(() => {});
+              let forceTimer = null;
+              await Promise.race([
+                context.close(),
+                new Promise((_, reject) => { forceTimer = setTimeout(() => reject(new Error('Context close timeout')), 5000); })
+              ]).catch(() => {}).finally(() => clearTimeout(forceTimer));
             }
           }
         } catch (forceError) {
           console.warn(`[closePage] ⚠️ Force-close also failed: ${forceError.message}`);
         }
-        return;
+        // The page never closed: the browser is probably frozen. Callers use this to have
+        // the pool replace it instead of reusing it.
+        return false;
       }
 
       // Log retry attempt

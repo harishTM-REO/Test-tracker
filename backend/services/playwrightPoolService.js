@@ -694,16 +694,26 @@ class PlaywrightPoolService {
       }
     }
 
-    const closing = (async () => {
-      for (const browser of browsers) {
-        try {
-          await browser.close();
-          this.stats.totalBrowsersClosed++;
-        } catch (error) {
-          console.warn(`⚠️ Error closing browser:`, error.message);
-        }
+    // A frozen Chromium may never answer close(). Without a limit here the job's final
+    // cleanup (and restart() after a prioritization timeout) waited forever, and every
+    // later acquireBrowser() waited on closingPromise with it.
+    const CLOSE_TIMEOUT = parseInt(process.env.BROWSER_CLOSE_TIMEOUT) || 15000;
+    const closing = Promise.allSettled(browsers.map(async (browser) => {
+      let closeTimer = null;
+      try {
+        await Promise.race([
+          browser.close(),
+          new Promise((_, reject) => {
+            closeTimer = setTimeout(() => reject(new Error(`close() timed out after ${CLOSE_TIMEOUT}ms`)), CLOSE_TIMEOUT);
+          })
+        ]);
+        this.stats.totalBrowsersClosed++;
+      } catch (error) {
+        console.warn(`⚠️ Error closing browser:`, error.message);
+      } finally {
+        clearTimeout(closeTimer);
       }
-    })();
+    }));
     this.closingPromise = closing;
     await closing;
     if (this.closingPromise === closing) this.closingPromise = null;
