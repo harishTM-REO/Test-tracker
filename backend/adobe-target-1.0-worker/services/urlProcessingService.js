@@ -1685,7 +1685,21 @@ class URLDynamicCategorizationService {
     };
     }
     
+    // The runtime caches (keywords, fuzzy matches, URL tree, structural signals)
+    // only make sense for one site. This object is shared by every job, so clear
+    // them before and after each site: otherwise they grow for the life of the
+    // worker (~80MB per dataset) and structuralSignals from the first site is
+    // reused for every later one.
     categorizeDynamically(prioritizedUrls) {
+        this.clearRuntimeCaches();
+        try {
+            return this.categorizeDynamicallyUncached(prioritizedUrls);
+        } finally {
+            this.clearRuntimeCaches();
+        }
+    }
+
+    categorizeDynamicallyUncached(prioritizedUrls) {
     const allUrls = this.extractAllUrls(prioritizedUrls || []);
     const documentExtensions = /\.(pdf|doc|docx|xls|xlsx|ppt|pptx|txt|csv|zip|rar|7z|tar|gz|xml|json)$/i;
     const cleaned = allUrls.filter(u => {
